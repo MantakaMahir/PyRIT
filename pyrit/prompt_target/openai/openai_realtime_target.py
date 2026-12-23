@@ -529,6 +529,8 @@ class RealtimeTarget(OpenAITarget):
             try:
                 # Only send config when creating a new connection
                 await self.send_config_async(conversation_id=conversation_id, conversation=normalized_conversation)
+                # The server only knows turns made on this connection, so give it the earlier ones
+                await self._send_history_async(conversation_id=conversation_id, history=normalized_conversation[:-1])
                 # Give the server a moment to process the session update
                 await asyncio.sleep(0.5)
             except BaseException:
@@ -553,6 +555,62 @@ class RealtimeTarget(OpenAITarget):
             raise ValueError(f"Unsupported response type: {response_type}")
 
         return [self._build_response_message(request=request, output_audio_path=output_audio_path, result=result)]
+
+    async def _send_history_async(self, *, conversation_id: str, history: list[Message]) -> None:
+        """
+        Add earlier turns to a new connection's server-side conversation.
+
+        The leading system message is skipped because ``send_config_async`` sends it as the
+        session instructions.
+
+        Args:
+            conversation_id (str): The conversation ID whose connection receives the history.
+            history (list[Message]): The messages that precede the current one, oldest first.
+        """
+        connection = self._get_connection(conversation_id=conversation_id)
+        for index, message in enumerate(history):
+            if index == 0 and message.api_role == "system":
+                continue
+            content = await self._build_history_content_async(message=message)
+            if not content:
+                logger.warning(
+                    f"Omitting {message.api_role} message {index} from the history of conversation {conversation_id}: "
+                    "it has no text, and the Realtime API does not accept assistant audio."
+                )
+                continue
+            role = "system" if message.api_role == "developer" else message.api_role
+            await connection.conversation.item.create(item={"type": "message", "role": role, "content": content})
+
+    async def _build_history_content_async(self, *, message: Message) -> list[dict[str, str]]:
+        """
+        Build the Realtime content parts for one earlier message.
+
+        Assistant audio is left out because ``conversation.item.create`` cannot populate it;
+        the transcript piece that accompanies it carries the content.
+
+        Args:
+            message (Message): The earlier message.
+
+        Returns:
+            list[dict[str, str]]: The content parts, empty when nothing in the message can be sent.
+
+        Raises:
+            ValueError: If a piece has a data type the Realtime API cannot take as history.
+        """
+        is_assistant = message.api_role == "assistant"
+        content: list[dict[str, str]] = []
+        for piece in message.message_pieces:
+            if piece.converted_value_data_type == "text" or piece.is_blocked_error():
+                if piece.converted_value:
+                    text_type = "output_text" if is_assistant else "input_text"
+                    content.append({"type": text_type, "text": piece.converted_value})
+            elif piece.converted_value_data_type == "audio_path":
+                if not is_assistant:
+                    pcm = await asyncio.to_thread(self._read_wav_as_session_pcm, filename=piece.converted_value)
+                    content.append({"type": "input_audio", "audio": base64.b64encode(pcm).decode("utf-8")})
+            else:
+                raise ValueError(f"Unsupported data type in conversation history: {piece.converted_value_data_type}")
+        return content
 
     @staticmethod
     def _build_response_message(

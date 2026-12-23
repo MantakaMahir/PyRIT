@@ -23,7 +23,9 @@ from openai.types.realtime import (
 from scipy.io import wavfile
 
 from pyrit.exceptions.exception_classes import ServerErrorException
+from pyrit.executor.attack import PromptSendingAttack
 from pyrit.models import Message, MessagePiece, TokenUsage
+from pyrit.prompt_normalizer import PromptNormalizer
 from pyrit.prompt_target import RealtimeTarget, ServerVadConfig
 from pyrit.prompt_target.common.realtime_audio import (
     CommittedEvent,
@@ -822,6 +824,152 @@ async def test_multi_turn_reuses_connection(target):
     assert target.send_text_async.call_count == 2
 
     await target.cleanup_target_async()
+
+
+def _completed_turn_connection() -> AsyncMock:
+    """A fake Realtime connection that acknowledges each item and answers each response.create."""
+    connection = AsyncMock()
+    events: asyncio.Queue[Any] = asyncio.Queue()
+    turns = iter(range(100))
+
+    async def create_item(*, item: dict[str, Any]) -> None:
+        events.put_nowait(SimpleNamespace(type="conversation.item.added", item=item))
+        events.put_nowait(SimpleNamespace(type="conversation.item.done", item=item))
+
+    async def create_response() -> None:
+        response_id = f"resp_{next(turns)}"
+        events.put_nowait(SimpleNamespace(type="response.created", response=SimpleNamespace(id=response_id)))
+        events.put_nowait(
+            SimpleNamespace(
+                type="response.output_audio.delta",
+                response_id=response_id,
+                item_id="item",
+                delta=base64.b64encode(b"\x01\x00" * 8).decode("utf-8"),
+            )
+        )
+        events.put_nowait(
+            SimpleNamespace(
+                type="response.output_audio_transcript.delta", response_id=response_id, item_id="item", delta="reply"
+            )
+        )
+        events.put_nowait(
+            SimpleNamespace(
+                type="response.done",
+                response=SimpleNamespace(id=response_id, status="completed", status_details=None, usage=None),
+            )
+        )
+
+    async def iterate() -> AsyncIterator[Any]:
+        while True:
+            yield await events.get()
+
+    connection.conversation.item.create.side_effect = create_item
+    connection.response.create.side_effect = create_response
+    connection.__aiter__ = lambda _: iterate()
+    return connection
+
+
+def _sent_items(connection: AsyncMock) -> list[tuple[str, list[dict[str, str]]]]:
+    """Return the (role, content) of every item sent on the connection, in order."""
+    items = [call.kwargs["item"] for call in connection.conversation.item.create.await_args_list]
+    return [(item["role"], item["content"]) for item in items]
+
+
+async def test_prepended_conversation_reaches_the_server(target):
+    connection = _completed_turn_connection()
+    target._connect_async = AsyncMock(return_value=connection)
+    attack = PromptSendingAttack(objective_target=target)
+
+    result = await attack.execute_async(
+        objective="objective",
+        next_message=Message.from_prompt(prompt="What is my name?", role="user"),
+        prepended_conversation=[
+            Message.from_prompt(prompt="Be brief.", role="system"),
+            Message.from_prompt(prompt="My name is Ada.", role="user"),
+            Message.from_prompt(prompt="Nice to meet you, Ada.", role="assistant"),
+        ],
+    )
+
+    assert result.last_response is not None
+    assert result.last_response.converted_value == "reply"
+    assert connection.session.update.await_args.kwargs["session"]["instructions"] == "Be brief."
+    assert _sent_items(connection) == [
+        ("user", [{"type": "input_text", "text": "My name is Ada."}]),
+        ("assistant", [{"type": "output_text", "text": "Nice to meet you, Ada."}]),
+        ("user", [{"type": "input_text", "text": "What is my name?"}]),
+    ]
+    connection.response.create.assert_awaited_once()
+
+
+async def test_branched_conversation_sends_history_once_on_its_new_connection(target, sqlite_instance):
+    first, branch = _completed_turn_connection(), _completed_turn_connection()
+    target._connect_async = AsyncMock(side_effect=[first, branch])
+    normalizer = PromptNormalizer()
+
+    async def send_async(*, text: str, conversation_id: str) -> None:
+        await normalizer.send_prompt_async(
+            message=Message.from_prompt(prompt=text, role="user"), target=target, conversation_id=conversation_id
+        )
+
+    await send_async(text="turn 1", conversation_id="original")
+    await send_async(text="turn 2", conversation_id="original")
+    branch_id = await sqlite_instance.duplicate_conversation_excluding_last_turn_async(conversation_id="original")
+    await send_async(text="turn 2, reworded", conversation_id=branch_id)
+    await send_async(text="turn 3", conversation_id=branch_id)
+
+    # The live connection already holds its own turns, so nothing is sent twice.
+    assert _sent_items(first) == [
+        ("user", [{"type": "input_text", "text": "turn 1"}]),
+        ("user", [{"type": "input_text", "text": "turn 2"}]),
+    ]
+    # The assistant's reply was stored as transcript + audio; only the transcript can be replayed.
+    assert _sent_items(branch) == [
+        ("user", [{"type": "input_text", "text": "turn 1"}]),
+        ("assistant", [{"type": "output_text", "text": "reply"}]),
+        ("user", [{"type": "input_text", "text": "turn 2, reworded"}]),
+        ("user", [{"type": "input_text", "text": "turn 3"}]),
+    ]
+
+
+async def test_history_user_audio_is_sent_as_input_audio(target, tmp_path):
+    pcm = b"\x01\x02" * 8
+    connection = AsyncMock()
+    target._existing_conversation["conv"] = connection
+    wav_path = _write_wav(tmp_path / "earlier.wav", pcm=pcm)
+    piece = MessagePiece(role="user", original_value=wav_path, original_value_data_type="audio_path")
+
+    await target._send_history_async(conversation_id="conv", history=[Message(message_pieces=[piece])])
+
+    assert _sent_items(connection) == [
+        ("user", [{"type": "input_audio", "audio": base64.b64encode(pcm).decode("utf-8")}])
+    ]
+
+
+async def test_history_assistant_audio_without_transcript_is_omitted_with_warning(target, caplog):
+    connection = AsyncMock()
+    target._existing_conversation["conv"] = connection
+    piece = MessagePiece(role="assistant", original_value="reply.wav", original_value_data_type="audio_path")
+
+    with caplog.at_level(logging.WARNING):
+        await target._send_history_async(conversation_id="conv", history=[Message(message_pieces=[piece])])
+
+    connection.conversation.item.create.assert_not_awaited()
+    assert "Omitting assistant message 0" in caplog.text
+
+
+async def test_history_failure_discards_the_connection(target):
+    connection = _completed_turn_connection()
+    connection.conversation.item.create.side_effect = ConnectionError("dropped")
+    target._connect_async = AsyncMock(return_value=connection)
+    conversation = [Message.from_prompt(prompt=text, role="user") for text in ("earlier", "current")]
+    for message in conversation:
+        message.message_pieces[0].conversation_id = "conv"
+
+    with pytest.raises(ConnectionError, match="dropped"):
+        await target._send_prompt_to_target_async(normalized_conversation=conversation)
+
+    assert "conv" not in target._existing_conversation
+    connection.close.assert_awaited_once()
 
 
 async def test_receive_events_skips_stale_response_done(target):

@@ -26,7 +26,7 @@ from pyrit.output import output_attack_async
 #
 # This notebooks shows how to interact with the Realtime Target to send text or audio prompts and receive back an audio output and the text transcript of that audio.
 #
-# Note: because this target needs an active websocket connection for multiturn conversations, it does not have a "conversation_history" that you can backtrack and alter, so not all attacks will work with this target (ie Crescendo will not work)
+# Note: the server keeps the conversation on an active websocket connection. When a conversation that already has history opens a new connection (for example with a prepended conversation, or after Crescendo backtracks), the earlier turns are sent to the server first. Assistant turns are sent as their text transcripts because the API does not accept assistant audio as history.
 # %% [markdown]
 # ## Target Initialization
 # %%
