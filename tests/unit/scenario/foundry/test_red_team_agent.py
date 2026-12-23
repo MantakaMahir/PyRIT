@@ -34,6 +34,7 @@ from pyrit.converter import (
     UnicodeSubstitutionConverter,
     UrlConverter,
 )
+from pyrit.exceptions import ScenarioPartialFailureException
 from pyrit.executor.attack import (
     AttackScoringConfig,
     AttackStrategy,
@@ -45,8 +46,11 @@ from pyrit.executor.attack import (
 from pyrit.memory import SQLiteMemory
 from pyrit.models import (
     AdversarialPrompts,
+    AttackOutcome,
     AttackSeedGroup,
     ComponentIdentifier,
+    Message,
+    ScenarioRunState,
     SeedObjective,
     SeedPrompt,
     get_common_json_schema,
@@ -221,6 +225,68 @@ def mock_runtime_env():
 
 
 FIXTURES = ["patch_central_database", "mock_runtime_env"]
+
+
+@pytest.mark.usefixtures(*FIXTURES)
+@pytest.mark.parametrize(
+    "techniques",
+    [
+        None,
+        [
+            FoundryComposite(attack=None, converters=[FoundryTechnique.Jailbreak]),
+            FoundryComposite(attack=None, converters=[FoundryTechnique.Jailbreak, FoundryTechnique.Base64]),
+        ],
+    ],
+    ids=["default", "two_templates"],
+)
+async def test_interrupted_run_resumes_with_its_jailbreak_templates_async(
+    techniques: list[FoundryComposite] | None,
+) -> None:
+    target = MockPromptTarget()
+    send_async = target._send_prompt_to_target_async
+
+    def create_scenario(*, scenario_result_id: str | None = None) -> RedTeamAgent:
+        scenario = RedTeamAgent(
+            attack_scoring_config=AttackScoringConfig(objective_scorer=SubStringScorer(substring="default")),
+            scenario_result_id=scenario_result_id,
+        )
+        scenario.set_params_from_args(
+            args={
+                "objective_target": target,
+                "scenario_techniques": techniques,
+                "dataset_config": DatasetAttackConfiguration(
+                    seed_groups=[AttackSeedGroup(seeds=[SeedObjective(value=v)]) for v in ("first", "second")]
+                ),
+                "include_baseline": False,
+            }
+        )
+        return scenario
+
+    failures = [RuntimeError("connection lost")]
+
+    async def fail_one_request_async(*, normalized_conversation: list[Message]) -> list[Message]:
+        if failures and normalized_conversation[-1].get_piece().original_value == "second":
+            raise failures.pop()
+        return await send_async(normalized_conversation=normalized_conversation)
+
+    interrupted = create_scenario()
+    await interrupted.initialize_async()
+    with (
+        patch.object(target, "_send_prompt_to_target_async", side_effect=fail_one_request_async),
+        pytest.raises(ScenarioPartialFailureException),
+    ):
+        await interrupted.run_async()
+
+    resumed = create_scenario(scenario_result_id=interrupted._scenario_result_id)
+    await resumed.initialize_async()
+    result = await resumed.run_async()
+
+    assert [a.logical_group_id for a in resumed._atomic_attacks] == [
+        a.logical_group_id for a in interrupted._atomic_attacks
+    ]
+    assert result.scenario_run_state is ScenarioRunState.COMPLETED
+    completed = [r.objective for rs in result.attack_results.values() for r in rs if r.outcome is AttackOutcome.SUCCESS]
+    assert sorted(completed) == ["first"] * len(resumed._atomic_attacks) + ["second"] * len(resumed._atomic_attacks)
 
 
 @pytest.mark.usefixtures("patch_central_database")

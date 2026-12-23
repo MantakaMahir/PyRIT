@@ -10,8 +10,9 @@ available attacks against specified datasets.
 """
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -262,13 +263,17 @@ def _get_factory(composite: FoundryComposite) -> AttackTechniqueFactory:
     return _ATTACK_FACTORIES.get(composite.attack, _DEFAULT_FACTORY)
 
 
+# Metadata key under which the drawn jailbreak templates are persisted, in build order, so a resumed run
+# rebuilds the same attacks.
+_JAILBREAK_TEMPLATES_METADATA_KEY = "jailbreak_templates"
+
+
 @dataclass(frozen=True)
 class _ConverterSpecification:
     """Declarative construction details for a Foundry converter technique."""
 
     factory: type[Converter]
     kwargs: tuple[tuple[str, Any], ...] = ()
-    deferred_kwargs: tuple[tuple[str, Callable[[], Any]], ...] = ()
     target_kwarg: str | None = None
 
     def create(self, *, converter_target: PromptTarget | None) -> Converter:
@@ -285,7 +290,6 @@ class _ConverterSpecification:
             ValueError: If a target-backed converter has no supplied generation target.
         """
         kwargs = dict(self.kwargs)
-        kwargs.update((name, factory()) for name, factory in self.deferred_kwargs)
         if self.target_kwarg:
             if converter_target is None:
                 raise ValueError("This converter requires an explicitly configured adversarial target.")
@@ -345,10 +349,7 @@ class RedTeamAgent(Scenario):
             FoundryTechnique.UnicodeConfusable: _ConverterSpecification(UnicodeConfusableConverter),
             FoundryTechnique.UnicodeSubstitution: _ConverterSpecification(UnicodeSubstitutionConverter),
             FoundryTechnique.Url: _ConverterSpecification(UrlConverter),
-            FoundryTechnique.Jailbreak: _ConverterSpecification(
-                TextJailbreakConverter,
-                deferred_kwargs=(("jailbreak_template", lambda: TextJailBreak(random_template=True)),),
-            ),
+            FoundryTechnique.Jailbreak: _ConverterSpecification(TextJailbreakConverter),
         }
     )
 
@@ -400,6 +401,8 @@ class RedTeamAgent(Scenario):
         )
 
         self._scenario_composites: list[FoundryComposite] = []
+        self._jailbreak_templates: list[TextJailBreak] = []
+        self._stored_jailbreak_templates: list[str] = []
 
     def get_requirements(self) -> ScenarioRequirements:
         """
@@ -588,7 +591,42 @@ class RedTeamAgent(Scenario):
         Returns:
             list[AtomicAttack]: The list of AtomicAttack instances in this scenario.
         """
+        self._jailbreak_templates = []
+        self._stored_jailbreak_templates = []
+        if self._scenario_result_id is not None and context.is_resume:
+            stored = await self._memory.get_scenario_results_async(scenario_result_ids=[self._scenario_result_id])
+            self._stored_jailbreak_templates = list(stored[0].metadata.get(_JAILBREAK_TEMPLATES_METADATA_KEY) or [])
         return await run_legacy_sync_async(self._build_atomic_attacks, context=context)
+
+    def _build_initial_scenario_metadata(self) -> dict[str, Any]:
+        """
+        Persist the drawn jailbreak templates alongside the base scenario metadata.
+
+        Returns:
+            dict[str, Any]: The base metadata plus the template file names, when any were drawn.
+        """
+        metadata = super()._build_initial_scenario_metadata()
+        if self._jailbreak_templates:
+            metadata[_JAILBREAK_TEMPLATES_METADATA_KEY] = [
+                Path(template.template_source).name for template in self._jailbreak_templates
+            ]
+        return metadata
+
+    def _create_converter(self, *, specification: _ConverterSpecification) -> Converter:
+        """
+        Create a composite's converter, replaying the stored jailbreak template on resume.
+
+        Returns:
+            Converter: The configured converter.
+        """
+        if specification.factory is not TextJailbreakConverter:
+            return specification.create(converter_target=self._adversarial_chat)
+        if self._stored_jailbreak_templates:
+            template = TextJailBreak(template_file_name=self._stored_jailbreak_templates.pop(0))
+        else:
+            template = TextJailBreak(random_template=True)
+        self._jailbreak_templates.append(template)
+        return TextJailbreakConverter(jailbreak_template=template)
 
     def _build_atomic_attacks(self, *, context: ScenarioContext) -> list[AtomicAttack]:
         """
@@ -708,10 +746,10 @@ class RedTeamAgent(Scenario):
             KeyError: If a converter technique in the composite has no converter specification.
         """
         factory = _get_factory(composite)
-        converters: list[Converter] = []
-        for technique in composite.converters:
-            converter_specification = self._CONVERTER_SPECIFICATIONS[technique]
-            converters.append(converter_specification.create(converter_target=self._adversarial_chat))
+        converters = [
+            self._create_converter(specification=self._CONVERTER_SPECIFICATIONS[technique])
+            for technique in composite.converters
+        ]
 
         attack_technique = factory.create(
             objective_target=context.objective_target,
